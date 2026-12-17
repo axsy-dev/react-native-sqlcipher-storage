@@ -9,6 +9,8 @@ const mockDbInstance = {
   run: jest.fn(),
   close: jest.fn(),
   prepare: jest.fn(),
+  configure: jest.fn(),
+  interrupt: jest.fn(),
 };
 
 jest.mock("@journeyapps/sqlcipher", () => ({
@@ -103,6 +105,132 @@ describe("SQLite operations via IPC handlers", () => {
         "PRAGMA cipher_migrate",
         expect.any(Function),
       );
+    });
+
+    it("sets a 5 s busy timeout", async () => {
+      await handlers["sqlite:open"]({}, {name: "busy.db"});
+      expect(mockDbInstance.configure).toHaveBeenCalledWith(
+        "busyTimeout",
+        5000,
+      );
+    });
+
+    it("closes the previous connection when the same database is reopened", async () => {
+      await handlers["sqlite:open"]({}, {name: "reopen.db"});
+      expect(mockDbInstance.close).not.toHaveBeenCalled();
+      await handlers["sqlite:open"]({}, {name: "reopen.db"});
+      expect(mockDbInstance.close).toHaveBeenCalledTimes(1);
+      await handlers["sqlite:close"]({}, {path: "reopen.db"});
+    });
+
+    it("retries a close that fails, then opens a new connection", async () => {
+      await handlers["sqlite:open"]({}, {name: "retry.db"});
+      mockDbInstance.close
+        .mockImplementationOnce((cb) => cb(new Error("SQLITE_BUSY")))
+        .mockImplementationOnce((cb) => cb(new Error("SQLITE_BUSY")));
+      await handlers["sqlite:open"]({}, {name: "retry.db"});
+      expect(mockDbInstance.close).toHaveBeenCalledTimes(3);
+      expect(sqlite3.Database).toHaveBeenCalledTimes(2);
+      await handlers["sqlite:close"]({}, {path: "retry.db"});
+    });
+
+    it("keeps a connection that will not close, and a reopen reuses it with its transaction rolled back", async () => {
+      const error = jest.spyOn(console, "error").mockImplementation(() => {});
+      await handlers["sqlite:open"]({}, {name: "stuck.db", key: "k"});
+      mockDbInstance.close.mockImplementation((cb) =>
+        cb(new Error("SQLITE_BUSY: unable to close")),
+      );
+      mockDbInstance.run.mockClear();
+
+      await db.main.closeAll();
+      expect(error).toHaveBeenCalledWith(
+        expect.stringContaining("could not close stuck.db"),
+        expect.any(Error),
+      );
+      await expect(
+        handlers["sqlite:close"]({}, {path: "stuck.db"}),
+      ).rejects.toThrow("unable to close");
+
+      await handlers["sqlite:open"]({}, {name: "stuck.db", key: "k"});
+      expect(sqlite3.Database).toHaveBeenCalledTimes(1);
+      expect(mockDbInstance.run).toHaveBeenCalledWith(
+        "ROLLBACK",
+        expect.any(Function),
+      );
+      const results = await handlers["sqlite:backgroundExecuteSqlBatch"](
+        {},
+        {
+          dbargs: {dbname: "stuck.db"},
+          executes: [{qid: "1", sql: "SELECT 1", params: []}],
+        },
+      );
+      expect(results[0].type).toBe("success");
+
+      await expect(
+        handlers["sqlite:open"]({}, {name: "stuck.db", key: "other"}),
+      ).rejects.toThrow("different key");
+      error.mockRestore();
+      mockDbInstance.close.mockImplementation((cb) => cb(null));
+      await db.main.closeAll();
+    }, 30000);
+  });
+
+  describe("closeAll", () => {
+    it("never closes while a batch is running", async () => {
+      await handlers["sqlite:open"]({}, {name: "busy-batch.db"});
+      let finishStatement;
+      mockDbInstance.prepare.mockImplementation(function (sql, cb) {
+        cb.call(
+          {
+            all: jest.fn((params, done) => {
+              finishStatement = () => done.call({}, null, []);
+            }),
+            run: jest.fn(),
+            finalize: jest.fn((done) => done(null)),
+          },
+          null,
+        );
+      });
+      mockDbInstance.close.mockClear();
+      const running = handlers["sqlite:backgroundExecuteSqlBatch"](
+        {},
+        {
+          dbargs: {dbname: "busy-batch.db"},
+          executes: [
+            {qid: "1", sql: "SELECT 1", params: []},
+            {qid: "2", sql: "SELECT 2", params: []},
+          ],
+        },
+      );
+      await new Promise((r) => setTimeout(r, 0));
+      const closing = db.main.closeAll();
+      await new Promise((r) => setTimeout(r, 50));
+      expect(mockDbInstance.close).not.toHaveBeenCalled();
+      finishStatement();
+      await closing;
+      expect(mockDbInstance.close).toHaveBeenCalledTimes(1);
+      const results = await running;
+      expect(results[1].result).toBe("Database was closed");
+    });
+
+    it("closes every open database and forgets them", async () => {
+      await db.main.closeAll();
+      mockDbInstance.close.mockClear();
+      await handlers["sqlite:open"]({}, {name: "all-a.db"});
+      await handlers["sqlite:open"]({}, {name: "all-b.db"});
+      await db.main.closeAll();
+      expect(mockDbInstance.close).toHaveBeenCalledTimes(2);
+      await expect(
+        handlers["sqlite:backgroundExecuteSqlBatch"](
+          {},
+          {dbargs: {dbname: "all-a.db"}, executes: []},
+        ),
+      ).rejects.toThrow("Database does not exist");
+    });
+
+    it("resolves when nothing is open", async () => {
+      await db.main.closeAll();
+      await expect(db.main.closeAll()).resolves.toBeUndefined();
     });
   });
 

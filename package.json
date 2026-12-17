@@ -90,6 +90,7 @@
     "react-native-test-app": "^4.4.12",
     "react-native-web": "^0.21.1",
     "react-test-renderer": "18.2.0",
+    "sqlite3": "5.1.7",
     "typescript": "5.0.4"
   },
   "dependencies": {
