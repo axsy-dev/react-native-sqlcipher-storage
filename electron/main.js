@@ -12,6 +12,10 @@ import {existsSync, unlinkSync} from "fs";
  * @prop {Array<any>} rows
  */
 
+// node-sqlite3 defaults to 1 s. Gives a write more room when another connection
+// to the same file (one still closing, or another process) holds the lock.
+const BUSY_TIMEOUT_MS = 5000;
+
 class SQLite {
   /**
    * @type {Map<string, AsyncDatabase>}
@@ -52,8 +56,13 @@ class SQLite {
    */
   open = async (event, options) => {
     const openPath = this.#safePath(options.name);
+    // A renderer reload reopens its databases without closing them. Left open,
+    // the old connection keeps any transaction it was in, and its write lock
+    // makes every write on the new connection fail with SQLITE_BUSY.
+    await this.#closeQuietly(this.#dbKey(options));
     const db = await AsyncDatabase.newDatabase(openPath);
     try {
+      db.configure("busyTimeout", BUSY_TIMEOUT_MS);
       if (options.key) {
         const escapedKey = options.key.replace(/'/g, "''");
         await db.run(`PRAGMA key = '${escapedKey}'`);
@@ -81,6 +90,34 @@ class SQLite {
       this.#databases.delete(key);
     }
   };
+
+  /**
+   * Closes every open database, rolling back any transaction left open. Call it
+   * before reloading the renderer that opened them.
+   * @returns {Promise<void>}
+   */
+  closeAll = async () => {
+    await Promise.all(
+      [...this.#databases.keys()].map((key) => this.#closeQuietly(key)),
+    );
+  };
+
+  /**
+   * @param {string} key
+   * @returns {Promise<void>}
+   */
+  async #closeQuietly(key) {
+    const db = this.#databases.get(key);
+    if (!db) {
+      return;
+    }
+    this.#databases.delete(key);
+    try {
+      await db.close();
+    } catch (err) {
+      console.warn(`[sqlcipher] closing ${key} failed`, err);
+    }
+  }
 
   /**
    * @param {Event} event
@@ -256,6 +293,14 @@ class AsyncDatabase {
   }
 
   /**
+   * @param {"busyTimeout"} option
+   * @param {number} value
+   */
+  configure(option, value) {
+    this.#db.configure(option, value);
+  }
+
+  /**
    * @returns {Promise<void>}
    */
   close() {
@@ -361,5 +406,6 @@ export const db = {
         sqlite.backgroundExecuteSqlBatch,
       );
     },
+    closeAll: sqlite.closeAll,
   },
 };

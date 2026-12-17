@@ -9,6 +9,7 @@ const mockDbInstance = {
   run: jest.fn(),
   close: jest.fn(),
   prepare: jest.fn(),
+  configure: jest.fn(),
 };
 
 jest.mock("@journeyapps/sqlcipher", () => ({
@@ -103,6 +104,57 @@ describe("SQLite operations via IPC handlers", () => {
         "PRAGMA cipher_migrate",
         expect.any(Function),
       );
+    });
+
+    it("sets a 5 s busy timeout", async () => {
+      await handlers["sqlite:open"]({}, {name: "busy.db"});
+      expect(mockDbInstance.configure).toHaveBeenCalledWith(
+        "busyTimeout",
+        5000,
+      );
+    });
+
+    it("closes the previous connection when the same database is reopened", async () => {
+      await handlers["sqlite:open"]({}, {name: "reopen.db"});
+      expect(mockDbInstance.close).not.toHaveBeenCalled();
+      await handlers["sqlite:open"]({}, {name: "reopen.db"});
+      expect(mockDbInstance.close).toHaveBeenCalledTimes(1);
+      await handlers["sqlite:close"]({}, {path: "reopen.db"});
+    });
+
+    it("still opens when closing the previous connection fails", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      await handlers["sqlite:open"]({}, {name: "badclose.db"});
+      mockDbInstance.close.mockImplementationOnce((cb) =>
+        cb(new Error("SQLITE_BUSY: unable to close")),
+      );
+      await handlers["sqlite:open"]({}, {name: "badclose.db"});
+      expect(warn).toHaveBeenCalled();
+      expect(sqlite3.Database).toHaveBeenCalledTimes(2);
+      warn.mockRestore();
+      await handlers["sqlite:close"]({}, {path: "badclose.db"});
+    });
+  });
+
+  describe("closeAll", () => {
+    it("closes every open database and forgets them", async () => {
+      await db.main.closeAll();
+      mockDbInstance.close.mockClear();
+      await handlers["sqlite:open"]({}, {name: "all-a.db"});
+      await handlers["sqlite:open"]({}, {name: "all-b.db"});
+      await db.main.closeAll();
+      expect(mockDbInstance.close).toHaveBeenCalledTimes(2);
+      await expect(
+        handlers["sqlite:backgroundExecuteSqlBatch"](
+          {},
+          {dbargs: {dbname: "all-a.db"}, executes: []},
+        ),
+      ).rejects.toThrow("Database does not exist");
+    });
+
+    it("resolves when nothing is open", async () => {
+      await db.main.closeAll();
+      await expect(db.main.closeAll()).resolves.toBeUndefined();
     });
   });
 

@@ -49,6 +49,10 @@ Each platform implements the same four operations: `open`, `close`, `delete`, `b
 
 Transactions are queued per-database in `txLocks` (keyed by db name). Each lock tracks a FIFO queue and an `inProgress` flag. Locked transactions automatically wrap statements in `BEGIN`/`COMMIT`/`ROLLBACK`. Statements within a transaction are batched and sent to the native layer via `backgroundExecuteSqlBatch`.
 
+### Electron connections outlive the renderer
+
+`main.js` holds the connections in the main process, so a renderer reload (`webContents.reload()`, `location.reload()`, Ctrl+R) does not close them. `open` used to replace a connection without closing it: the leaked one kept any transaction it was in, and its write lock made every write on the new connection fail with `SQLITE_BUSY` (react-app's CodePush activation reload bounced to Login this way). `open` now closes the previous connection for that name, and hosts call `db.main.closeAll()` before reloading the renderer. Keep both; `__tests__/electron.main.reopen.test.js` runs them against a real SQLite file.
+
 ## Project conventions
 
 - ES Modules (`"type": "module"` in package.json)
