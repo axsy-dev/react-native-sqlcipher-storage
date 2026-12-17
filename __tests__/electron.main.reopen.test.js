@@ -21,7 +21,7 @@ import {app, ipcMain} from "electron";
 import {rmSync} from "fs";
 import {db} from "../electron/main.js";
 
-jest.setTimeout(20000);
+jest.setTimeout(30000);
 
 db.main.init();
 const handlers = Object.fromEntries(ipcMain.handle.mock.calls);
@@ -135,5 +135,71 @@ describe("closeAll", () => {
     ]);
     expect(await count(name)).toBe(2);
     expect(await count(other)).toBe(1);
+  });
+});
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// About 1 s on a laptop: long enough to be running when the close comes.
+const SLOW =
+  "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5000000) SELECT count(*) AS n FROM c";
+const ENDLESS =
+  "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) AS n FROM c";
+
+// node-sqlite3 refuses to close a connection while a statement is
+// unfinalized, which it is for as long as a batch runs. The renderer is
+// usually mid-batch when it reloads.
+describe("closing while a batch is running", () => {
+  it("closeAll waits for the batch, so a reopen can write", async () => {
+    await exec(name, "BEGIN", "INSERT INTO t VALUES (2)");
+    const running = exec(name, SLOW);
+    await sleep(50);
+    await db.main.closeAll();
+    await running;
+    await open(name);
+    expect(await exec(name, "INSERT INTO t VALUES (3)")).toEqual([
+      expect.objectContaining({rowsAffected: 1}),
+    ]);
+    expect(await count(name)).toBe(2);
+  });
+
+  it("a reopen waits for the batch, so it can write", async () => {
+    await exec(name, "BEGIN", "INSERT INTO t VALUES (2)");
+    const running = exec(name, SLOW);
+    await sleep(50);
+    await open(name);
+    expect(await exec(name, "INSERT INTO t VALUES (3)")).toEqual([
+      expect.objectContaining({rowsAffected: 1}),
+    ]);
+    await running;
+    expect(await count(name)).toBe(2);
+  });
+
+  it("the rest of a running batch is dropped, not run on the closed connection", async () => {
+    const running = exec(name, SLOW, "INSERT INTO t VALUES (9)");
+    await sleep(50);
+    await db.main.closeAll();
+    const [slow, insert] = await running;
+    expect(slow).toEqual(expect.objectContaining({rows: [{n: 5000000}]}));
+    expect(insert).toBe("Database was closed");
+    await open(name);
+    expect(await count(name)).toBe(1);
+  });
+
+  it("a statement still running at the deadline is interrupted, then the close completes", async () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    await exec(name, "BEGIN", "INSERT INTO t VALUES (2)");
+    const running = exec(name, ENDLESS);
+    await sleep(50);
+    const started = Date.now();
+    await db.main.closeAll();
+    expect(Date.now() - started).toBeGreaterThanOrEqual(4500);
+    expect(Date.now() - started).toBeLessThan(9000);
+    expect((await running)[0]).toMatch(/interrupt/i);
+    await open(name);
+    expect(await exec(name, "INSERT INTO t VALUES (3)")).toEqual([
+      expect.objectContaining({rowsAffected: 1}),
+    ]);
+    expect(await count(name)).toBe(2);
+    warn.mockRestore();
   });
 });

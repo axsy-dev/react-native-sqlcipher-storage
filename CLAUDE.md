@@ -51,7 +51,9 @@ Transactions are queued per-database in `txLocks` (keyed by db name). Each lock 
 
 ### Electron connections outlive the renderer
 
-`main.js` holds the connections in the main process, so a renderer reload (`webContents.reload()`, `location.reload()`, Ctrl+R) does not close them. `open` used to replace a connection without closing it: the leaked one kept any transaction it was in, and its write lock made every write on the new connection fail with `SQLITE_BUSY` (react-app's CodePush activation reload bounced to Login this way). `open` now closes the previous connection for that name, and hosts call `db.main.closeAll()` before reloading the renderer. Keep both; `__tests__/electron.main.reopen.test.js` runs them against a real SQLite file.
+`main.js` holds the connections in the main process, so a renderer reload (`webContents.reload()`, `location.reload()`, Ctrl+R) does not close them. `open` used to replace a connection without closing it: the leaked one kept any transaction it was in, and its write lock made every write on the new connection fail with `SQLITE_BUSY` (react-app's CodePush activation reload bounced to Login this way). `open` now closes the previous connection for that name, and hosts call `db.main.closeAll()` before reloading the renderer.
+
+Closing is the hard part. node-sqlite3 queues a `close()` behind a running statement and then fails it with `SQLITE_BUSY` ("unable to close due to unfinalized statements", sometimes "not an error") because the statement isn't finalized yet, and the renderer is usually mid-batch when it reloads. So a close stops batches at their next statement, waits for the running one (interrupting it after 5 s), and only then calls `close()`, retrying. A connection that still won't close stays in the map and the next `open` reuses it after a `ROLLBACK`; never drop a connection from the map unless its close succeeded, and never open a second connection beside one that is still open. `__tests__/electron.main.reopen.test.js` covers these against a real SQLite file.
 
 ## Project conventions
 
