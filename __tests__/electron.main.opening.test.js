@@ -267,6 +267,33 @@ describe("closeAll with opens in progress", () => {
   });
 });
 
+// The queue must still know the second open once the first, which it was
+// queued behind, has finished.
+it.each([
+  ["closeAll", closeAll],
+  ["close", () => close(name)],
+  ["delete", () => remove(name)],
+])("%s waits for an open that was queued behind another", async (_, act) => {
+  const first = hold(name, "key");
+  const opening = open(name);
+  await first.reached;
+  const second = hold(name, "cipher_migrate");
+  // Let the first open past the second hold.
+  second.used = true;
+  const reopening = open(name);
+  first.release();
+  await opening;
+  second.used = false;
+  await second.reached;
+
+  const closing = act();
+  expect(await isPending(closing)).toBe(true);
+  second.release();
+  await closing;
+  expect(openHandles()).toBe(0);
+  await reopening;
+});
+
 describe("an open that fails", () => {
   const failAt = (step) => {
     const {onStep} = control;
