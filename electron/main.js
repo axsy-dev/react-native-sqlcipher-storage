@@ -31,6 +31,13 @@ class SQLite {
   #databases = new Map();
 
   /**
+   * The last open, close or delete queued for each name, until it settles.
+   * @type {Map<string, {done: Promise<any>, isClose: boolean}>}
+   * @private
+   */
+  #queues = new Map();
+
+  /**
    * @type {string}
    * @private
    */
@@ -64,6 +71,55 @@ class SQLite {
   open = async (event, options) => {
     const openPath = this.#safePath(options.name);
     const name = this.#dbKey(options);
+    await this.#enqueue(name, () => this.#open(name, openPath, options));
+  };
+
+  /**
+   * Runs `work` once every earlier open, close and delete of `name` has
+   * settled, or at once if there are none. An open takes several native calls,
+   * and its connection is in `#databases` only after the last one: anything
+   * that looked there in between would miss it. In call order, a close sees
+   * what every earlier open left, and never what a later one opens.
+   * `work` must not enqueue on the same name: it would wait for itself.
+   * @template T
+   * @param {string} name
+   * @param {() => Promise<T>} work
+   * @param {boolean} [isClose]
+   * @returns {Promise<T>}
+   */
+  #enqueue(name, work, isClose = false) {
+    const previous = this.#queues.get(name)?.done;
+    const done = previous ? previous.then(work, work) : work();
+    const entry = {done, isClose};
+    this.#queues.set(name, entry);
+    const settled = () => {
+      if (this.#queues.get(name) === entry) {
+        this.#queues.delete(name);
+      }
+    };
+    done.then(settled, settled);
+    return done;
+  }
+
+  /**
+   * Closes back to back share one attempt.
+   * @param {string} name
+   * @returns {Promise<{closed: boolean, error?: unknown}>}
+   */
+  #enqueueClose(name) {
+    const last = this.#queues.get(name);
+    return last?.isClose
+      ? last.done
+      : this.#enqueue(name, () => this.#close(name), true);
+  }
+
+  /**
+   * @param {string} name
+   * @param {string} openPath
+   * @param {{key?: string, migrate?: boolean}} options
+   * @returns {Promise<void>}
+   */
+  async #open(name, openPath, options) {
     // A renderer reload reopens its databases without closing them. Left open,
     // the old connection keeps any transaction it was in, and its write lock
     // makes every write on a second connection fail with SQLITE_BUSY.
@@ -85,10 +141,12 @@ class SQLite {
       db.keyHash = keyHash(options.key);
       this.#databases.set(name, db);
     } catch (err) {
-      await db.close();
+      // Tracked, so that if it will not close now a later close tries again.
+      this.#databases.set(name, db);
+      await this.#close(name);
       throw err;
     }
-  };
+  }
 
   /**
    * The previous connection would not close. A second connection to the file
@@ -123,40 +181,36 @@ class SQLite {
    * @returns {Promise<void>}
    */
   close = async (event, options) => {
-    const {closed, error} = await this.#close(this.#dbKey(options));
+    const {closed, error} = await this.#enqueueClose(this.#dbKey(options));
     if (!closed) {
       throw error;
     }
   };
 
   /**
-   * Closes every open database, rolling back any transaction left open. Call it
-   * before reloading the renderer that opened them. Never rejects: a database
-   * that will not close is logged and stays tracked, and the next `open` of it
-   * reuses that connection.
+   * Closes every open database, rolling back any transaction left open, and
+   * waits for the opens in progress to close those too. Opens that start later
+   * are neither waited for nor closed. Call it before reloading the renderer
+   * that opened them, and before quitting: Electron aborts if Node goes away
+   * while a native call is running. Never rejects: a database that will not
+   * close is logged and stays tracked, and the next `open` of it reuses that
+   * connection.
    * @returns {Promise<void>}
    */
   closeAll = async () => {
-    await Promise.all(
-      [...this.#databases.keys()].map((key) => this.#close(key)),
-    );
+    const names = new Set([...this.#databases.keys(), ...this.#queues.keys()]);
+    await Promise.all([...names].map((name) => this.#enqueueClose(name)));
   };
 
   /**
    * Closes `key`'s connection and forgets it, or keeps tracking it if it will
-   * not close. Concurrent calls share one attempt.
+   * not close. Call it from queued work only.
    * @param {string} key
    * @returns {Promise<{closed: boolean, error?: unknown}>}
    */
-  #close(key) {
+  async #close(key) {
     const db = this.#databases.get(key);
-    if (!db) {
-      return Promise.resolve({closed: true});
-    }
-    db.closeAttempt ??= this.#closeConnection(key, db).finally(() => {
-      db.closeAttempt = null;
-    });
-    return db.closeAttempt;
+    return db ? this.#closeConnection(key, db) : {closed: true};
   }
 
   /**
@@ -225,10 +279,13 @@ class SQLite {
    */
   delete = async (event, options) => {
     const key = this.#dbKey(options);
-    if (this.#databases.has(key)) {
-      await this.close(event, options);
-    }
-    this.#deleteDatabase(key);
+    await this.#enqueue(key, async () => {
+      const {closed, error} = await this.#close(key);
+      if (!closed) {
+        throw error;
+      }
+      this.#deleteDatabase(key);
+    });
   };
 
   /**
@@ -375,9 +432,6 @@ class AsyncDatabase {
 
   /** Bumped by each close, so a running batch stops at its next statement. */
   generation = 0;
-
-  /** @type {Promise<{closed: boolean, error?: unknown}> | null} */
-  closeAttempt = null;
 
   /** @type {string} */
   keyHash = "";
